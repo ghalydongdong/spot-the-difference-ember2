@@ -2,9 +2,11 @@
 //
 // Two copies of a picture sit side by side; the right-hand copy carries seven
 // small alterations. Clicking either copy near an alteration marks it found.
-// Three scenes, a start screen, scoring, a hint with cooldown, a win overlay,
-// keyboard shortcuts and soft beeps round it out. Adding ?shot=harbor (or
-// kitchen / garden / start) stages a frozen frame for screenshots instead of
+// Four scenes (the fourth, Night Market, is a bonus), a start screen,
+// scoring, streak/accuracy/rank stats with achievements, a hint with
+// cooldown, a win overlay, keyboard shortcuts and soft beeps round it out.
+// Adding ?shot=harbor (or kitchen / garden / night-market / start) stages
+// a frozen frame for screenshots instead of
 // starting interactive play. No libraries and no network calls are involved.
 
 import { SCENES, PW, PH } from './scenes.js';
@@ -43,6 +45,138 @@ const game = {
   audio: undefined,
 };
 
+/* ----------------------- stats & achievements ----------------------- */
+// Session-only record of how the player is doing. Nothing is persisted:
+// closing the tab wipes it, which keeps the game honest about being a
+// single sitting rather than pretending to be a profile.
+const stats = {
+  streak: 0,            // correct finds in a row, reset by any miss
+  bestStreak: 0,        // longest such run this session
+  guesses: 0,           // every click that landed inside a picture
+  correctGuesses: 0,    // clicks that actually uncovered a difference
+  scenesCleared: 0,     // scenes finished, replays included
+  flawlessClears: 0,    // finishes with no miss during that scene
+  missesThisScene: 0,   // scratch counter feeding flawlessClears
+  hintsThisScene: 0,
+  bestTimes: {},        // scene id -> fastest clear, in seconds
+  lastClear: null,      // details of the most recent finish, for the overlay
+  unlocked: new Set(),  // achievement ids earned this session
+  freshUnlocks: [],     // achievements earned by the latest clear only
+};
+
+// Rank ladder: score alone would reward grinding one easy scene, so the
+// higher titles also demand clears spread across the catalogue.
+const RANK_TITLES = [
+  { title: 'Casual Glancer', score: 0, clears: 0 },
+  { title: 'Sharp-Eyed Scout', score: 700, clears: 1 },
+  { title: 'Difference Hunter', score: 1600, clears: 2 },
+  { title: 'Eagle of Ember', score: 2600, clears: 3 },
+  { title: 'Grand Spotter', score: 3800, clears: 4 },
+  { title: 'Living Magnifier', score: 5200, clears: 6 },
+];
+
+const ACHIEVEMENTS = [
+  { id: 'first-clear', label: 'First Light', test: () => stats.scenesCleared >= 1 },
+  { id: 'hot-streak', label: 'On Fire (5 streak)', test: () => stats.bestStreak >= 5 },
+  { id: 'perfect-streak', label: 'Unbroken (7 streak)', test: () => stats.bestStreak >= 7 },
+  { id: 'flawless', label: 'Flawless Finish', test: () => stats.flawlessClears >= 1 },
+  { id: 'no-hint-clear', label: 'Unaided Eye', test: () => stats.lastClear?.hints === 0 },
+  { id: 'speedster', label: 'Speedster (under 60s)', test: () => stats.lastClear?.seconds < 60 },
+  { id: 'tourist', label: 'Full Tour', test: () => game.completed.size >= SCENES.length },
+  { id: 'sharpshooter', label: 'Sharpshooter (90%+)', test: () => accuracyPercent() >= 90 && stats.guesses >= 14 },
+];
+
+function accuracyPercent() {
+  if (stats.guesses === 0) return 100;
+  return Math.round((stats.correctGuesses / stats.guesses) * 100);
+}
+
+function rankTitle() {
+  let earned = RANK_TITLES[0].title;
+  for (const rung of RANK_TITLES) {
+    if (game.score >= rung.score && stats.scenesCleared >= rung.clears) {
+      earned = rung.title;
+    }
+  }
+  return earned;
+}
+
+function nextRankHint() {
+  for (const rung of RANK_TITLES) {
+    if (game.score < rung.score || stats.scenesCleared < rung.clears) {
+      const needs = [];
+      if (game.score < rung.score) needs.push(`${rung.score - game.score} more points`);
+      if (stats.scenesCleared < rung.clears) {
+        needs.push(`${rung.clears - stats.scenesCleared} more clear(s)`);
+      }
+      return `Next rank ${rung.title}: ${needs.join(' and ')}`;
+    }
+  }
+  return 'Top rank reached — every title is yours.';
+}
+
+function resetStats() {
+  stats.streak = 0;
+  stats.bestStreak = 0;
+  stats.guesses = 0;
+  stats.correctGuesses = 0;
+  stats.scenesCleared = 0;
+  stats.flawlessClears = 0;
+  stats.missesThisScene = 0;
+  stats.hintsThisScene = 0;
+  stats.bestTimes = {};
+  stats.lastClear = null;
+  stats.unlocked = new Set();
+  stats.freshUnlocks = [];
+}
+
+function recordGuess(wasCorrect) {
+  stats.guesses += 1;
+  if (wasCorrect) {
+    stats.correctGuesses += 1;
+    stats.streak += 1;
+    stats.bestStreak = Math.max(stats.bestStreak, stats.streak);
+  } else {
+    stats.streak = 0;
+    stats.missesThisScene += 1;
+  }
+}
+
+function recordSceneClear(scene) {
+  const seconds = Math.max(1, Math.round(game.elapsed));
+  const previousBest = stats.bestTimes[scene.id];
+  const isRecord = previousBest === undefined || seconds < previousBest;
+  if (isRecord) stats.bestTimes[scene.id] = seconds;
+  stats.scenesCleared += 1;
+  if (stats.missesThisScene === 0) stats.flawlessClears += 1;
+  stats.lastClear = {
+    sceneName: scene.name,
+    seconds,
+    isRecord,
+    misses: stats.missesThisScene,
+    hints: stats.hintsThisScene,
+  };
+  stats.freshUnlocks = [];
+  for (const badge of ACHIEVEMENTS) {
+    if (!stats.unlocked.has(badge.id) && badge.test()) {
+      stats.unlocked.add(badge.id);
+      stats.freshUnlocks.push(badge.label);
+    }
+  }
+  return stats.lastClear;
+}
+
+function bestTimeText(scene) {
+  const best = stats.bestTimes[scene.id];
+  return best === undefined ? 'no clear yet' : `best ${clockText(best)}`;
+}
+
+function statsStripText() {
+  return `🔥 streak ${stats.streak} (best ${stats.bestStreak}) · ` +
+    `accuracy ${accuracyPercent()}% · rank ${rankTitle()} · ` +
+    `${bestTimeText(currentScene())}`;
+}
+
 const currentScene = () => SCENES[game.sceneIndex];
 const stillHidden = () => currentScene().diffs.length - game.found.size;
 
@@ -55,7 +189,9 @@ function clockText(seconds) {
 function announce() {
   statusLine.textContent =
     `${currentScene().name}. ${game.found.size} of 7 found, ` +
-    `${stillHidden()} remaining. Score ${game.score}. ${game.message}`;
+    `${stillHidden()} remaining. Score ${game.score}. ` +
+    `Streak ${stats.streak}, accuracy ${accuracyPercent()}%, ` +
+    `rank ${rankTitle()}. ${game.message}`;
 }
 
 // Load a scene. Score, mistakes, hints and completions survive unless the
@@ -67,11 +203,15 @@ function loadScene(index, keepScore = true) {
   game.hintIndex = -1;
   game.hintUntil = 0;
   game.flash = null;
+  stats.missesThisScene = 0;
+  stats.hintsThisScene = 0;
+  stats.freshUnlocks = [];
   if (!keepScore) {
     game.score = 0;
     game.mistakes = 0;
     game.hintsUsed = 0;
     game.completed = new Set();
+    resetStats();
   }
   game.startedAt = performance.now() - game.elapsed * 1000;
   game.message = `${currentScene().name} — find the 7 differences!`;
@@ -123,6 +263,7 @@ function useHint() {
   game.hintUntil = now + 2200;
   game.hintReadyAt = now + 20000;
   game.hintsUsed += 1;
+  stats.hintsThisScene += 1;
   game.score = Math.max(0, game.score - 75);
   game.message = 'Hint ring shown (−75). Next hint in 20s.';
   beep(520);
@@ -143,6 +284,7 @@ function registerGuess(point) {
   });
 
   if (bestIndex < 0) {
+    recordGuess(false);
     game.mistakes += 1;
     game.score = Math.max(0, game.score - 50);
     game.flash = { x: point.x, y: point.y, ok: false, until: performance.now() + 650 };
@@ -152,8 +294,12 @@ function registerGuess(point) {
     return;
   }
 
+  recordGuess(true);
   game.found.add(bestIndex);
-  const gained = Math.max(40, 120 - Math.floor(bestDistance));
+  // A long unbroken run earns a small kicker on top of the base points,
+  // so careful play compounds instead of only punishing misses.
+  const streakBonus = stats.streak >= 3 ? (stats.streak - 2) * 10 : 0;
+  const gained = Math.max(40, 120 - Math.floor(bestDistance)) + streakBonus;
   game.score += gained;
   game.flash = { x: point.x, y: point.y, ok: true, until: performance.now() + 650 };
   game.message = `Found: ${currentScene().diffs[bestIndex][2]} (+${gained})`;
@@ -165,7 +311,13 @@ function registerGuess(point) {
     game.completed.add(game.sceneIndex);
     const bonus = Math.max(0, 600 - Math.floor(game.elapsed) * 2);
     game.score += bonus;
-    game.message = `Scene complete! Time bonus +${bonus}.`;
+    const clear = recordSceneClear(currentScene());
+    const recordNote = clear.isRecord ? ' New best time!' : '';
+    const badgeNote = stats.freshUnlocks.length
+      ? ` Unlocked: ${stats.freshUnlocks.join(', ')}.`
+      : '';
+    game.message =
+      `Scene complete! Time bonus +${bonus}.${recordNote}${badgeNote}`;
     [660, 880, 1100, 1320].forEach((f, i) => setTimeout(() => beep(f, 0.18), i * 120));
   }
   announce();
@@ -173,9 +325,9 @@ function registerGuess(point) {
 
 function handleClick(px, py) {
   if (game.screen === 'start') {
-    for (let i = 0; i < 3; i++) {
-      const cardX = 70 + i * 400;
-      if (px > cardX && px < cardX + 370 && py > 300 && py < 640) {
+    for (let i = 0; i < SCENES.length; i++) {
+      const cardX = 40 + i * 305;
+      if (px > cardX && px < cardX + 285 && py > 300 && py < 640) {
         game.screen = 'play';
         loadScene(i, false);
       }
@@ -194,9 +346,9 @@ function handleClick(px, py) {
   if (py > 668 && py < 716) {
     if (px > 40 && px < 220) return useHint();
     if (px > 240 && px < 420) return loadScene(game.sceneIndex);
-    for (let i = 0; i < 3; i++) {
-      const btnX = 700 + i * 170;
-      if (px > btnX && px < btnX + 150) return loadScene(i);
+    for (let i = 0; i < SCENES.length; i++) {
+      const btnX = 500 + i * 190;
+      if (px > btnX && px < btnX + 175) return loadScene(i);
     }
     return;
   }
@@ -343,32 +495,37 @@ function drawStartScreen() {
     640, 250, 19, '#7e97ad', 'center', 600);
 
   SCENES.forEach((scene, i) => {
-    const cardX = 70 + i * 400;
+    const cardX = 40 + i * 305;
     const cardY = 300;
     ctx.save();
     ctx.shadowColor = 'rgba(0,0,0,.5)';
     ctx.shadowBlur = 24;
     ctx.shadowOffsetY = 10;
-    roundedPath(cardX, cardY, 370, 340, 22);
+    roundedPath(cardX, cardY, 285, 340, 22);
     ctx.fillStyle = '#fff8ec';
     ctx.fill();
     ctx.restore();
 
     ctx.save();
-    roundedPath(cardX + 15, cardY + 15, 340, (340 * PH) / PW, 14);
+    roundedPath(cardX + 15, cardY + 15, 255, (255 * PH) / PW, 14);
     ctx.clip();
     ctx.translate(cardX + 15, cardY + 15);
-    ctx.scale(340 / PW, 340 / PW);
+    ctx.scale(255 / PW, 255 / PW);
     scene.draw(ctx, false);
     ctx.restore();
 
-    write(`${i + 1}. ${scene.name}`, cardX + 185, cardY + (340 * PH) / PW + 48,
-      24, '#274156', 'center', 900);
-    write('7 differences · click to play', cardX + 185, cardY + (340 * PH) / PW + 80,
-      17, '#5b6b7c', 'center', 700);
+    write(`${i + 1}. ${scene.name}`, cardX + 142, cardY + (255 * PH) / PW + 52,
+      22, '#274156', 'center', 900);
+    write('7 differences · click to play', cardX + 142, cardY + (255 * PH) / PW + 84,
+      16, '#5b6b7c', 'center', 700);
+    if (stats.bestTimes[scene.id] !== undefined) {
+      write(`★ best ${clockText(stats.bestTimes[scene.id])}`,
+        cardX + 142, cardY + (255 * PH) / PW + 110, 15, '#c75146', 'center', 800);
+    }
   });
 
-  write('Keys 1–3 pick a scene · H hint · R restart', 640, 716, 18, '#7e97ad', 'center', 600);
+  write(`Keys 1–${SCENES.length} pick a scene · H hint · R restart`,
+    640, 716, 18, '#7e97ad', 'center', 600);
 }
 
 function drawWinOverlay() {
@@ -385,15 +542,27 @@ function drawWinOverlay() {
   write(`${currentScene().name} · time ${clockText(game.elapsed)} · ` +
     `mistakes ${game.mistakes} · hints ${game.hintsUsed}`,
     640, 376, 20, '#5b6b7c', 'center', 700);
-  write(`Score ${game.score}`, 640, 420, 34, '#c75146', 'center', 900);
-  drawButton(430, 470, 190, 'Next scene ▶', true);
-  drawButton(660, 470, 190, 'Play again');
+  write(`Score ${game.score}`, 640, 414, 34, '#c75146', 'center', 900);
+  const clear = stats.lastClear;
+  const recordTag = clear?.isRecord ? ' · ★ new best time' : '';
+  write(`${rankTitle()} · accuracy ${accuracyPercent()}% · ` +
+    `best streak ${stats.bestStreak} · ${bestTimeText(currentScene())}${recordTag}`,
+    640, 444, 17, '#274156', 'center', 700);
+  if (stats.freshUnlocks.length) {
+    write(`🏅 Unlocked: ${stats.freshUnlocks.join(' · ')}`,
+      640, 462, 15, '#c75146', 'center', 800);
+  } else {
+    write(nextRankHint(), 640, 462, 15, '#5b6b7c', 'center', 600);
+  }
+  drawButton(430, 478, 190, 'Next scene ▶', true);
+  drawButton(660, 478, 190, 'Play again');
 }
 
 function drawPlayScreen() {
   paintBackdrop();
   write('SPOT THE DIFFERENCE', 40, 46, 38, '#ffffff', 'left', 900);
-  write('Ember Edition · 3 scenes · 7 differences each', 42, 84, 19, '#a8c3d9', 'left', 600);
+  write(`Ember Edition · ${SCENES.length} scenes · 7 differences each`,
+    42, 84, 19, '#a8c3d9', 'left', 600);
 
   // Status pills, laid out right-aligned along the top edge.
   const pills = [
@@ -430,19 +599,21 @@ function drawPlayScreen() {
   drawPanel(LEFT_PANEL_X, false, 'ORIGINAL');
   drawPanel(RIGHT_PANEL_X, true, 'CHANGED');
 
-  write(game.message, 640, 640, 22, '#fdeecb', 'center', 700);
+  write(statsStripText(), 640, 618, 17, '#a8dadc', 'center', 700);
+  write(game.message, 640, 644, 22, '#fdeecb', 'center', 700);
 
   const cooldown = Math.max(0, Math.ceil((game.hintReadyAt - performance.now()) / 1000));
   drawButton(40, 668, 180, cooldown > 0 ? `Hint (${cooldown}s)` : 'Hint  [H]',
     false, cooldown > 0);
   drawButton(240, 668, 180, 'Restart  [R]');
-  write('Scene:', 660, 692, 19, '#a8c3d9', 'right', 700);
+  write('Scene:', 485, 692, 19, '#a8c3d9', 'right', 700);
   SCENES.forEach((scene, i) => {
-    const label = `${i + 1} ${scene.name.split(' ')[1]}${game.completed.has(i) ? ' ✓' : ''}`;
-    drawButton(700 + i * 170, 668, 150, label, i === game.sceneIndex);
+    const short = scene.name.replace(/^Ember /, '');
+    const label = `${i + 1} ${short}${game.completed.has(i) ? ' ✓' : ''}`;
+    drawButton(500 + i * 190, 668, 175, label, i === game.sceneIndex);
   });
   write('Click either picture to mark a difference · wrong clicks −50 · ' +
-    'hint −75 (20s cooldown) · keys 1–3 scenes, H hint, R restart',
+    `hint −75 (20s cooldown) · keys 1–${SCENES.length} scenes, H hint, R restart`,
     640, 752, 16, '#7e97ad', 'center', 600);
 
   if (game.won) drawWinOverlay();
@@ -475,7 +646,7 @@ canvas.addEventListener('pointerdown', (event) => {
 });
 
 addEventListener('keydown', (event) => {
-  if (event.key >= '1' && event.key <= '3') {
+  if (event.key >= '1' && event.key <= String(SCENES.length)) {
     game.screen = 'play';
     loadScene(Number(event.key) - 1, game.screen !== 'start');
   } else if (event.key.toLowerCase() === 'h') {
